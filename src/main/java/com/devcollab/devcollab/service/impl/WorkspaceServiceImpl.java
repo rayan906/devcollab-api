@@ -5,14 +5,25 @@ import com.devcollab.devcollab.dto.request.WorkspaceRequest;
 import com.devcollab.devcollab.dto.response.WorkspaceMemberResponse;
 import com.devcollab.devcollab.dto.response.WorkspaceResponse;
 import com.devcollab.devcollab.entity.*;
+import com.devcollab.devcollab.event.WorkspaceMemberInvitedEvent;
+import com.devcollab.devcollab.exception.BadRequestException;
+import com.devcollab.devcollab.exception.ConflictException;
+import com.devcollab.devcollab.exception.ForbiddenException;
+import com.devcollab.devcollab.exception.ResourceNotFoundException;
 import com.devcollab.devcollab.repository.*;
+import com.devcollab.devcollab.service.WorkspaceAccessService;
+import com.devcollab.devcollab.service.WorkspaceCacheService;
 import com.devcollab.devcollab.service.WorkspaceService;
 import com.devcollab.devcollab.util.SecurityUtil;
 import lombok.RequiredArgsConstructor;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.stream.Collectors;
 
 @Service
 @RequiredArgsConstructor
@@ -21,6 +32,9 @@ public class WorkspaceServiceImpl implements WorkspaceService {
     private final WorkspaceRepository workspaceRepository;
     private final WorkspaceMemberRepository workspaceMemberRepository;
     private final UserRepository userRepository;
+    private final WorkspaceAccessService workspaceAccessService;
+    private final WorkspaceCacheService workspaceCacheService;
+    private final ApplicationEventPublisher eventPublisher;
     private final SecurityUtil securityUtil;
 
     @Override
@@ -29,77 +43,97 @@ public class WorkspaceServiceImpl implements WorkspaceService {
         User currentUser = securityUtil.getCurrentUser();
 
         Workspace workspace = Workspace.builder()
-                .name(request.getName())
+                .name(request.getName().trim())
                 .description(request.getDescription())
                 .owner(currentUser)
                 .build();
 
         Workspace saved = workspaceRepository.save(workspace);
 
-        // Add creator as OWNER member
         WorkspaceMember ownerMember = WorkspaceMember.builder()
                 .workspace(saved)
                 .user(currentUser)
                 .role(WorkspaceRole.OWNER)
                 .build();
-        workspaceMemberRepository.save(ownerMember);
+        WorkspaceMember savedOwner = workspaceMemberRepository.save(ownerMember);
 
-        return mapToResponse(saved);
+        return workspaceCacheService.toWorkspaceResponse(saved, List.of(savedOwner));
     }
 
     @Override
+    @Transactional(readOnly = true)
     public List<WorkspaceResponse> getMyWorkspaces() {
         String userId = securityUtil.getCurrentUserId();
-        return workspaceRepository.findAllByMemberUserId(userId)
+        List<Workspace> workspaces = workspaceRepository.findAllByMemberUserId(userId);
+        if (workspaces.isEmpty()) {
+            return List.of();
+        }
+
+        List<String> workspaceIds = workspaces.stream().map(Workspace::getId).toList();
+        Map<String, List<WorkspaceMember>> membersByWorkspace = workspaceMemberRepository
+                .findAllByWorkspaceIdIn(workspaceIds)
                 .stream()
-                .map(this::mapToResponse)
+                .collect(Collectors.groupingBy(m -> m.getWorkspace().getId()));
+
+        return workspaces.stream()
+                .map(ws -> workspaceCacheService.toWorkspaceResponse(
+                        ws, membersByWorkspace.getOrDefault(ws.getId(), List.of())))
                 .toList();
     }
 
     @Override
+    @Transactional(readOnly = true)
     public WorkspaceResponse getWorkspace(String workspaceId) {
-        Workspace workspace = getWorkspaceAndVerifyMember(workspaceId);
-        return mapToResponse(workspace);
+        workspaceAccessService.requireMember(workspaceId, securityUtil.getCurrentUserId());
+        return workspaceCacheService.getWorkspaceResponse(workspaceId);
     }
 
     @Override
     @Transactional
     public WorkspaceResponse updateWorkspace(String workspaceId, WorkspaceRequest request) {
-        Workspace workspace = getWorkspaceAndVerifyMember(workspaceId);
-        verifyAdminOrOwner(workspaceId);
+        String currentUserId = securityUtil.getCurrentUserId();
+        workspaceAccessService.requireAdminOrOwner(workspaceId, currentUserId);
+        Workspace workspace = workspaceAccessService.requireWorkspace(workspaceId);
 
-        workspace.setName(request.getName());
+        workspace.setName(request.getName().trim());
         workspace.setDescription(request.getDescription());
 
-        return mapToResponse(workspaceRepository.save(workspace));
+        Workspace saved = workspaceRepository.save(workspace);
+        workspaceCacheService.evictWorkspaceCaches(workspaceId);
+
+        List<WorkspaceMember> members = workspaceMemberRepository.findAllByWorkspaceId(workspaceId);
+        return workspaceCacheService.toWorkspaceResponse(saved, members);
     }
 
     @Override
     @Transactional
     public void deleteWorkspace(String workspaceId) {
-        Workspace workspace = getWorkspaceAndVerifyMember(workspaceId);
-        verifyOwner(workspaceId);
+        String currentUserId = securityUtil.getCurrentUserId();
+        workspaceAccessService.requireOwner(workspaceId, currentUserId);
+        Workspace workspace = workspaceAccessService.requireWorkspace(workspaceId);
         workspaceRepository.delete(workspace);
+        workspaceCacheService.evictWorkspaceCaches(workspaceId);
     }
 
     @Override
     @Transactional
     public WorkspaceMemberResponse inviteMember(String workspaceId, InviteMemberRequest request) {
-        getWorkspaceAndVerifyMember(workspaceId);
-        verifyAdminOrOwner(workspaceId);
+        User currentUser = securityUtil.getCurrentUser();
+        workspaceAccessService.requireAdminOrOwner(workspaceId, currentUser.getId());
 
         if (request.getRole() == WorkspaceRole.OWNER) {
-            throw new RuntimeException("Cannot assign OWNER role to invited members");
+            throw new BadRequestException("Cannot assign OWNER role to invited members");
         }
 
-        User invitedUser = userRepository.findByEmail(request.getEmail())
-                .orElseThrow(() -> new RuntimeException("User not found with email: " + request.getEmail()));
+        String normalizedEmail = request.getEmail().trim().toLowerCase(Locale.ROOT);
+        User invitedUser = userRepository.findByEmail(normalizedEmail)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found with email: " + normalizedEmail));
 
         if (workspaceMemberRepository.existsByWorkspaceIdAndUserId(workspaceId, invitedUser.getId())) {
-            throw new RuntimeException("User is already a member of this workspace");
+            throw new ConflictException("User is already a member of this workspace");
         }
 
-        Workspace workspace = workspaceRepository.findById(workspaceId).orElseThrow();
+        Workspace workspace = workspaceAccessService.requireWorkspace(workspaceId);
 
         WorkspaceMember member = WorkspaceMember.builder()
                 .workspace(workspace)
@@ -108,97 +142,50 @@ public class WorkspaceServiceImpl implements WorkspaceService {
                 .build();
 
         WorkspaceMember saved = workspaceMemberRepository.save(member);
-        return mapMemberToResponse(saved);
+        workspaceCacheService.evictWorkspaceCaches(workspaceId);
+
+        eventPublisher.publishEvent(new WorkspaceMemberInvitedEvent(
+                workspace.getId(),
+                workspace.getName(),
+                invitedUser.getEmail(),
+                invitedUser.getName(),
+                saved.getRole(),
+                currentUser.getName()
+        ));
+
+        return workspaceCacheService.toMemberResponse(saved);
     }
 
     @Override
+    @Transactional(readOnly = true)
     public List<WorkspaceMemberResponse> getMembers(String workspaceId) {
-        getWorkspaceAndVerifyMember(workspaceId);
-        return workspaceMemberRepository.findAllByWorkspaceId(workspaceId)
-                .stream()
-                .map(this::mapMemberToResponse)
-                .toList();
+        workspaceAccessService.requireMember(workspaceId, securityUtil.getCurrentUserId());
+        return workspaceCacheService.getMembersResponse(workspaceId);
     }
 
     @Override
     @Transactional
     public void removeMember(String workspaceId, String userId) {
-        getWorkspaceAndVerifyMember(workspaceId);
-        verifyAdminOrOwner(workspaceId);
-
         String currentUserId = securityUtil.getCurrentUserId();
+        WorkspaceMember actor = workspaceAccessService.requireAdminOrOwner(workspaceId, currentUserId);
+
         if (currentUserId.equals(userId)) {
-            throw new RuntimeException("You cannot remove yourself from the workspace");
+            throw new BadRequestException("You cannot remove yourself from the workspace");
         }
 
-        WorkspaceMember member = workspaceMemberRepository
+        WorkspaceMember target = workspaceMemberRepository
                 .findByWorkspaceIdAndUserId(workspaceId, userId)
-                .orElseThrow(() -> new RuntimeException("Member not found"));
+                .orElseThrow(() -> new ResourceNotFoundException("Member not found"));
 
-        if (member.getRole() == WorkspaceRole.OWNER) {
-            throw new RuntimeException("Cannot remove the workspace owner");
+        if (target.getRole() == WorkspaceRole.OWNER) {
+            throw new ForbiddenException("Cannot remove the workspace owner");
         }
 
-        workspaceMemberRepository.delete(member);
-    }
-
-    // ── Helper methods ──────────────────────────────────────────
-
-    private Workspace getWorkspaceAndVerifyMember(String workspaceId) {
-        String currentUserId = securityUtil.getCurrentUserId();
-        Workspace workspace = workspaceRepository.findById(workspaceId)
-                .orElseThrow(() -> new RuntimeException("Workspace not found"));
-        if (!workspaceMemberRepository.existsByWorkspaceIdAndUserId(workspaceId, currentUserId)) {
-            throw new RuntimeException("You are not a member of this workspace");
+        if (target.getRole() == WorkspaceRole.ADMIN && actor.getRole() != WorkspaceRole.OWNER) {
+            throw new ForbiddenException("Only the workspace owner can remove an admin");
         }
-        return workspace;
-    }
 
-    private void verifyAdminOrOwner(String workspaceId) {
-        String currentUserId = securityUtil.getCurrentUserId();
-        WorkspaceMember member = workspaceMemberRepository
-                .findByWorkspaceIdAndUserId(workspaceId, currentUserId)
-                .orElseThrow(() -> new RuntimeException("Member not found"));
-        if (member.getRole() == WorkspaceRole.MEMBER || member.getRole() == WorkspaceRole.VIEWER) {
-            throw new RuntimeException("You don't have permission to perform this action");
-        }
-    }
-
-    private void verifyOwner(String workspaceId) {
-        String currentUserId = securityUtil.getCurrentUserId();
-        WorkspaceMember member = workspaceMemberRepository
-                .findByWorkspaceIdAndUserId(workspaceId, currentUserId)
-                .orElseThrow(() -> new RuntimeException("Member not found"));
-        if (member.getRole() != WorkspaceRole.OWNER) {
-            throw new RuntimeException("Only the workspace owner can perform this action");
-        }
-    }
-
-    private WorkspaceResponse mapToResponse(Workspace workspace) {
-        List<WorkspaceMemberResponse> members = workspaceMemberRepository
-                .findAllByWorkspaceId(workspace.getId())
-                .stream()
-                .map(this::mapMemberToResponse)
-                .toList();
-
-        return WorkspaceResponse.builder()
-                .id(workspace.getId())
-                .name(workspace.getName())
-                .description(workspace.getDescription())
-                .ownerId(workspace.getOwner().getId())
-                .ownerName(workspace.getOwner().getName())
-                .members(members)
-                .createdAt(workspace.getCreatedAt())
-                .build();
-    }
-
-    private WorkspaceMemberResponse mapMemberToResponse(WorkspaceMember member) {
-        return WorkspaceMemberResponse.builder()
-                .userId(member.getUser().getId())
-                .name(member.getUser().getName())
-                .email(member.getUser().getEmail())
-                .role(member.getRole())
-                .joinedAt(member.getJoinedAt())
-                .build();
+        workspaceMemberRepository.delete(target);
+        workspaceCacheService.evictWorkspaceCaches(workspaceId);
     }
 }

@@ -38,6 +38,10 @@ public class Workspace {
     @Builder.Default
     private List<WorkspaceMember> members = new ArrayList<>();
 
+    @OneToMany(mappedBy = "workspace", cascade = CascadeType.ALL, orphanRemoval = true)
+    @Builder.Default
+    private List<Project> projects = new ArrayList<>();
+
     @CreationTimestamp
     @Column(name = "created_at", updatable = false)
     private LocalDateTime createdAt;

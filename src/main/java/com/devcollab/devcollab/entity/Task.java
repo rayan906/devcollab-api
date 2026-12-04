@@ -60,7 +60,7 @@ public class Task {
     @JoinColumn(name = "parent_task_id")
     private Task parentTask;
 
-    @OneToMany(mappedBy = "parentTask", cascade = CascadeType.ALL)
+    @OneToMany(mappedBy = "parentTask", cascade = CascadeType.ALL, orphanRemoval = true)
     @Builder.Default
     private List<Task> subtasks = new ArrayList<>();
 

@@ -3,8 +3,9 @@ package com.devcollab.devcollab.service.impl;
 import com.devcollab.devcollab.dto.request.ProjectRequest;
 import com.devcollab.devcollab.dto.response.ProjectResponse;
 import com.devcollab.devcollab.entity.*;
-import com.devcollab.devcollab.repository.*;
+import com.devcollab.devcollab.repository.ProjectRepository;
 import com.devcollab.devcollab.service.ProjectService;
+import com.devcollab.devcollab.service.WorkspaceAccessService;
 import com.devcollab.devcollab.util.SecurityUtil;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -17,59 +18,66 @@ import java.util.List;
 public class ProjectServiceImpl implements ProjectService {
 
     private final ProjectRepository projectRepository;
-    private final WorkspaceRepository workspaceRepository;
-    private final WorkspaceMemberRepository workspaceMemberRepository;
+    private final WorkspaceAccessService workspaceAccessService;
     private final SecurityUtil securityUtil;
 
     @Override
     @Transactional
     public ProjectResponse createProject(String workspaceId, ProjectRequest request) {
         User currentUser = securityUtil.getCurrentUser();
-        Workspace workspace = getWorkspaceAndVerifyMember(workspaceId);
-        verifyAdminOrOwner(workspaceId);
+        workspaceAccessService.requireAdminOrOwner(workspaceId, currentUser.getId());
+        Workspace workspace = workspaceAccessService.requireWorkspace(workspaceId);
 
         Project project = Project.builder()
-                .name(request.getName())
+                .name(request.getName().trim())
                 .description(request.getDescription())
                 .workspace(workspace)
                 .createdBy(currentUser)
-                .visibility(request.getVisibility() != null ?
-                        request.getVisibility() : ProjectVisibility.PUBLIC)
+                .status(request.getStatus() != null ? request.getStatus() : ProjectStatus.ACTIVE)
+                .visibility(request.getVisibility() != null
+                        ? request.getVisibility() : ProjectVisibility.PUBLIC)
                 .build();
 
         return mapToResponse(projectRepository.save(project));
     }
 
     @Override
+    @Transactional(readOnly = true)
     public List<ProjectResponse> getProjects(String workspaceId) {
-        getWorkspaceAndVerifyMember(workspaceId);
+        String currentUserId = securityUtil.getCurrentUserId();
+        WorkspaceMember member = workspaceAccessService.requireMember(workspaceId, currentUserId);
+
         return projectRepository.findAllByWorkspaceId(workspaceId)
                 .stream()
+                .filter(project -> workspaceAccessService.canAccessProject(project, member, currentUserId))
                 .map(this::mapToResponse)
                 .toList();
     }
 
     @Override
+    @Transactional(readOnly = true)
     public ProjectResponse getProject(String workspaceId, String projectId) {
-        getWorkspaceAndVerifyMember(workspaceId);
-        Project project = projectRepository.findById(projectId)
-                .orElseThrow(() -> new RuntimeException("Project not found"));
+        String currentUserId = securityUtil.getCurrentUserId();
+        WorkspaceMember member = workspaceAccessService.requireMember(workspaceId, currentUserId);
+        Project project = workspaceAccessService.requireProjectInWorkspace(workspaceId, projectId);
+        workspaceAccessService.verifyProjectVisibility(project, member, currentUserId);
         return mapToResponse(project);
     }
 
     @Override
     @Transactional
     public ProjectResponse updateProject(String workspaceId, String projectId, ProjectRequest request) {
-        getWorkspaceAndVerifyMember(workspaceId);
-        verifyAdminOrOwner(workspaceId);
+        String currentUserId = securityUtil.getCurrentUserId();
+        workspaceAccessService.requireAdminOrOwner(workspaceId, currentUserId);
+        Project project = workspaceAccessService.requireProjectInWorkspace(workspaceId, projectId);
 
-        Project project = projectRepository.findById(projectId)
-                .orElseThrow(() -> new RuntimeException("Project not found"));
-
-        project.setName(request.getName());
+        project.setName(request.getName().trim());
         project.setDescription(request.getDescription());
         if (request.getVisibility() != null) {
             project.setVisibility(request.getVisibility());
+        }
+        if (request.getStatus() != null) {
+            project.setStatus(request.getStatus());
         }
 
         return mapToResponse(projectRepository.save(project));
@@ -78,35 +86,10 @@ public class ProjectServiceImpl implements ProjectService {
     @Override
     @Transactional
     public void deleteProject(String workspaceId, String projectId) {
-        getWorkspaceAndVerifyMember(workspaceId);
-        verifyAdminOrOwner(workspaceId);
-
-        Project project = projectRepository.findById(projectId)
-                .orElseThrow(() -> new RuntimeException("Project not found"));
-
+        String currentUserId = securityUtil.getCurrentUserId();
+        workspaceAccessService.requireAdminOrOwner(workspaceId, currentUserId);
+        Project project = workspaceAccessService.requireProjectInWorkspace(workspaceId, projectId);
         projectRepository.delete(project);
-    }
-
-    // ── Helper methods ──────────────────────────────────────────
-
-    private Workspace getWorkspaceAndVerifyMember(String workspaceId) {
-        String currentUserId = securityUtil.getCurrentUserId();
-        Workspace workspace = workspaceRepository.findById(workspaceId)
-                .orElseThrow(() -> new RuntimeException("Workspace not found"));
-        if (!workspaceMemberRepository.existsByWorkspaceIdAndUserId(workspaceId, currentUserId)) {
-            throw new RuntimeException("You are not a member of this workspace");
-        }
-        return workspace;
-    }
-
-    private void verifyAdminOrOwner(String workspaceId) {
-        String currentUserId = securityUtil.getCurrentUserId();
-        WorkspaceMember member = workspaceMemberRepository
-                .findByWorkspaceIdAndUserId(workspaceId, currentUserId)
-                .orElseThrow(() -> new RuntimeException("Member not found"));
-        if (member.getRole() == WorkspaceRole.MEMBER || member.getRole() == WorkspaceRole.VIEWER) {
-            throw new RuntimeException("You don't have permission to perform this action");
-        }
     }
 
     private ProjectResponse mapToResponse(Project project) {
