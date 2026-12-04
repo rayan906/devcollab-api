@@ -32,10 +32,10 @@ public class ActivityLog {
     @Column(nullable = false)
     private String action;
 
-    @Column(name = "old_value")
+    @Column(name = "old_value", columnDefinition = "TEXT")
     private String oldValue;
 
-    @Column(name = "new_value")
+    @Column(name = "new_value", columnDefinition = "TEXT")
     private String newValue;
 
     @CreationTimestamp

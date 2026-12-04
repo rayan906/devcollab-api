@@ -17,6 +17,8 @@ public interface WorkspaceMemberRepository extends JpaRepository<WorkspaceMember
 
     List<WorkspaceMember> findAllByWorkspaceId(String workspaceId);
 
+    List<WorkspaceMember> findAllByWorkspaceIdIn(List<String> workspaceIds);
+
     Optional<WorkspaceMember> findByWorkspaceIdAndUserIdAndRole(
             String workspaceId, String userId, WorkspaceRole role);
 }

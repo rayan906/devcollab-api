@@ -31,4 +31,9 @@ build/
 
 ### VS Code ###
 .vscode/
-src/main/resources/application.properties
+.env
+.env.local
+.neon
+.agents/
+skills-lock.json
+hs_err_pid*.log

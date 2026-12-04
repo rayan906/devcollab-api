@@ -1,5 +1,9 @@
 target/
-*.md
 .git/
-.gitignore
-docker-compose.yml
+.idea/
+.vscode/
+.mvn/
+*.log
+.env
+.env.local
+.neon

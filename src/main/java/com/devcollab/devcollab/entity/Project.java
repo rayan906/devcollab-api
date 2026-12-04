@@ -9,6 +9,8 @@ import org.hibernate.annotations.CreationTimestamp;
 import org.hibernate.annotations.UpdateTimestamp;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
 
 @Entity
 @Table(name = "projects")
@@ -45,6 +47,10 @@ public class Project {
     @Column(nullable = false)
     @Builder.Default
     private ProjectVisibility visibility = ProjectVisibility.PUBLIC;
+
+    @OneToMany(mappedBy = "project", cascade = CascadeType.ALL, orphanRemoval = true)
+    @Builder.Default
+    private List<Task> tasks = new ArrayList<>();
 
     @CreationTimestamp
     @Column(name = "created_at", updatable = false)
