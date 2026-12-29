@@ -42,7 +42,7 @@ Controllers (/api/auth, /api/workspaces, /api/projects, /api/tasks)
 
 ## Quick Start (Docker Compose)
 
-1. Copy `.env.example` to `.env` and set your secrets (or use local defaults for development):
+1. Copy `.env.example` to `.env` and set `JWT_SECRET` (generate one with `openssl rand -hex 32`):
    ```bash
    cp .env.example .env
    ```
